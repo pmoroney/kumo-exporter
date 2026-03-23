@@ -37,7 +37,7 @@ def main():
     start_http_server(port)
     logger.info(f"Prometheus exporter started on port {port}")
 
-    ips_str = os.environ.get('KUMO_IPS', '192.168.13.91,192.168.13.113,192.168.13.143,192.168.13.165,192.168.13.225')
+    ips_str = os.environ.get('KUMO_IPS', '192.168.13.91,192.168.13.133,192.168.13.143,192.168.13.165,192.168.13.225')
     candidate_ips = {}
     for ip in ips_str.split(','):
         ip = ip.strip()
@@ -56,7 +56,7 @@ def main():
     kumos = account.make_pykumos()
     
     for name, unit in kumos.items():
-        logger.info(f"Found unit: {name} at {unit.get_address()}")
+        logger.info(f"Found unit: {name} at {unit._address}")
 
     # Refresh interval
     sleep_interval = int(os.environ.get('KUMO_REFRESH_INTERVAL', 60))
