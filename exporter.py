@@ -23,6 +23,8 @@ fan_speed_i = Info('kumo_fan_speed', 'Current fan speed', ['unit_name'])
 vane_dir_i = Info('kumo_vane_direction', 'Current vane direction', ['unit_name'])
 runstate_i = Info('kumo_runstate', 'Current run state', ['unit_name'])
 
+import ipaddress
+
 def main():
     username = os.environ.get('KUMO_USERNAME')
     password = os.environ.get('KUMO_PASSWORD')
@@ -35,11 +37,19 @@ def main():
     start_http_server(port)
     logger.info(f"Prometheus exporter started on port {port}")
 
-    # Set up Kumo Cloud Account
-    logger.info("Authenticating to Kumo Cloud...")
+    ips_str = os.environ.get('KUMO_IPS', '192.168.13.91,192.168.13.113,192.168.13.143,192.168.13.165,192.168.13.225')
+    candidate_ips = {}
+    for ip in ips_str.split(','):
+        ip = ip.strip()
+        if ip:
+            candidate_ips[ip] = ip
+
+    logger.info("Authenticating via Kumo Cloud V3 API...")
     account = KumoCloudAccount(username, password)
-    if not account.try_setup():
-        logger.error("Failed to authenticate or find units.")
+    
+    logger.info(f"Scanning the designated indoor unit IPs: {ips_str} ...")
+    if not account.try_setup_v3_only(candidate_ips=candidate_ips):
+        logger.error("Failed to authenticate or find any local units. (Check KUMO_IPS or credentials)")
         exit(1)
 
     logger.info("Fetching indoor units...")
