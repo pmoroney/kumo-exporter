@@ -688,9 +688,16 @@ func TestRefreshFallbackToLoginWithMinInterval(t *testing.T) {
 			switch r.URL.Path {
 			case "/v3/login":
 				loginCalls++
+				// A real auth server issues a fresh token pair on every
+				// login: the first login seeds the old (access0, refresh0)
+				// pair, the fallback login rotates to (access1, refresh1).
+				acc, ref := access0, refresh0
+				if loginCalls > 1 {
+					acc, ref = access1, refresh1
+				}
 				writeJSON(t, w, http.StatusOK, map[string]any{
 					"id":    "user-uuid-1234",
-					"token": map[string]any{"access": access0, "refresh": refresh0},
+					"token": map[string]any{"access": acc, "refresh": ref},
 				})
 			case "/v3/refresh":
 				refreshCalls++
