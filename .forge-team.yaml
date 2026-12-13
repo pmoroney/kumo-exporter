@@ -1,0 +1,23 @@
+version: 1
+default_branch: master
+checks:
+  - name: hygiene
+    run: 'unfmt=""; [ ! -f go.mod ] || unfmt="$(gofmt -l .)"; big="$(find . -not -path "./.git/*" -type f -size +1M)"; if [ -n "$unfmt" ]; then printf "Unformatted Go files (run gofmt -w .):\n%s\n" "$unfmt" >&2; fi; if [ -n "$big" ]; then printf "Files exceeding 1 MiB (remove compiled binaries):\n%s\n" "$big" >&2; fi; [ -z "$unfmt" ] && [ -z "$big" ]'
+  - name: build
+    run: '[ ! -f go.mod ] || CGO_ENABLED=0 go build ./...'
+  - name: vet
+    run: '[ ! -f go.mod ] || go vet ./...'
+  - name: test
+    run: '[ ! -f go.mod ] || go test -race -count=1 ./...'
+limits:
+  max_qa_rounds: 5
+  max_files_per_slice: 4
+  max_packages_per_slice: 2
+language_policy: go_only
+allow_cloud_opencode: false
+merge:
+  mode: architect_standard
+  require_human_on_high_risk: true
+  max_diff_lines: 1500
+  max_files: 20
+  method: squash
