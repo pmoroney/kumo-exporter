@@ -1,16 +1,21 @@
-// Package kumo implements the Comfort V3 Cloud REST and Socket.IO clients.
-//
-// This file is a compile-only stub for Forgejo Issue #7 (Red phase).
-// Signatures and exported identifiers follow docs/specs/0001-kumo-v3-go-exporter.md
-// section 3.3. Behavior is intentionally unimplemented.
 package kumo
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
+	"regexp"
+	"strings"
+	"sync"
 	"time"
 )
+
+var jwtRegex = regexp.MustCompile(`[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+`)
 
 const (
 	AppVersion              = "3.2.4"
@@ -20,50 +25,66 @@ const (
 	MaxResponseBodyBytes    = 4 << 20
 )
 
-// ErrUnauthorized is returned when the API rejects the supplied token.
 var ErrUnauthorized = errors.New("kumo: unauthorized")
 
-// APIError describes a non-2xx Comfort V3 API response.
 type APIError struct {
 	Method     string
 	Path       string
 	StatusCode int
 }
 
-// Error renders only method, path and status code; never response bodies.
 func (e *APIError) Error() string {
-	return "kumo: not implemented"
+	return fmt.Sprintf("kumo: %s %s failed with status %d", e.Method, e.Path, e.StatusCode)
 }
 
-// JWTClaims is the decoded payload of a Comfort V3 JWT.
 type JWTClaims struct {
 	ID  string `json:"id"`
 	Exp int64  `json:"exp"`
 }
 
-// ParseJWTClaims decodes the base64.RawURLEncoding JWT payload into JWTClaims.
 func ParseJWTClaims(token string) (JWTClaims, error) {
-	return JWTClaims{}, errors.New("not implemented")
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return JWTClaims{}, errors.New("invalid JWT: expected 3 parts")
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return JWTClaims{}, fmt.Errorf("decode JWT payload: %w", err)
+	}
+	var claims JWTClaims
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return JWTClaims{}, fmt.Errorf("unmarshal JWT claims: %w", err)
+	}
+	return claims, nil
 }
 
-// ApplyV3Headers sets the required Comfort V3 REST headers on h.
 func ApplyV3Headers(h http.Header, bearerToken string) {
+	h.Set("Accept", "application/json")
+	h.Set("Content-Type", "application/json")
+	h.Set("x-app-version", AppVersion)
+	h.Set("app-env", AppEnv)
+	h.Set("x-allow-cache", "false")
+	h.Set("Cache-Control", "no-cache, no-store")
+	if bearerToken != "" {
+		h.Set("Authorization", fmt.Sprintf("Bearer %s", bearerToken))
+	}
 }
 
-// RedactSecrets removes every non-empty secret from s.
 func RedactSecrets(s string, secrets ...string) string {
+	s = jwtRegex.ReplaceAllString(s, "[REDACTED]")
+	for _, secret := range secrets {
+		if secret != "" {
+			s = strings.ReplaceAll(s, secret, "[REDACTED]")
+		}
+	}
 	return s
 }
 
-// TokenProvider provides and refreshes Comfort V3 access tokens.
 type TokenProvider interface {
 	AccessToken(ctx context.Context) (string, error)
 	InvalidateAndRefresh(ctx context.Context, failedToken string) (string, error)
 }
 
-var _ TokenProvider = (*AuthManager)(nil)
-
-// AuthConfig configures an AuthManager.
 type AuthConfig struct {
 	BaseURL          string
 	Username         string
@@ -75,39 +96,277 @@ type AuthConfig struct {
 	RefreshSkew      time.Duration
 }
 
-// AuthManager manages Comfort V3 login, JWT refresh and authenticated requests.
-//
-// Zero value is not usable; construct via NewAuthManager.
 type AuthManager struct {
 	cfg AuthConfig
+
+	mu           sync.Mutex
+	userID       string
+	accessToken  string
+	refreshToken string
+	accessExp    int64
+	lastLogin    time.Time
 }
 
-// NewAuthManager builds an AuthManager from cfg.
 func NewAuthManager(cfg AuthConfig) (*AuthManager, error) {
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	if cfg.Sleep == nil {
+		cfg.Sleep = func(ctx context.Context, d time.Duration) error {
+			t := time.NewTimer(d)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return ctx.Err()
+			case <-t.C:
+				return nil
+			}
+		}
+	}
+	if cfg.MinLoginInterval == 0 {
+		cfg.MinLoginInterval = DefaultMinLoginInterval
+	}
+	if cfg.RefreshSkew == 0 {
+		cfg.RefreshSkew = DefaultRefreshSkew
+	}
+	if cfg.HTTPClient == nil {
+		cfg.HTTPClient = http.DefaultClient
+	}
 	return &AuthManager{cfg: cfg}, nil
 }
 
-// Login performs POST /v3/login and returns the access token.
 func (a *AuthManager) Login(ctx context.Context) (string, error) {
-	return "", errors.New("not implemented")
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.loginLocked(ctx)
 }
 
-// UserID returns the authenticated user id.
+func (a *AuthManager) loginLocked(ctx context.Context) (string, error) {
+	now := a.cfg.Now()
+	elapsed := now.Sub(a.lastLogin)
+	if elapsed < a.cfg.MinLoginInterval {
+		remaining := a.cfg.MinLoginInterval - elapsed
+		if err := a.cfg.Sleep(ctx, remaining); err != nil {
+			return "", err
+		}
+	}
+
+	body := map[string]any{
+		"username":   a.cfg.Username,
+		"password":   a.cfg.Password,
+		"appVersion": AppVersion,
+	}
+	jsonBody, err := json.Marshal(body)
+	if err != nil {
+		return "", err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.cfg.BaseURL+"/v3/login", bytes.NewReader(jsonBody))
+	if err != nil {
+		return "", err
+	}
+	h := req.Header
+	ApplyV3Headers(h, "")
+
+	resp, err := a.cfg.HTTPClient.Do(req)
+	if err != nil {
+		return "", a.redactError(err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBodyBytes))
+		return "", a.redactError(fmt.Errorf("login failed with status %d: %s", resp.StatusCode, string(bodyBytes)))
+	}
+
+	var res struct {
+		ID    string `json:"id"`
+		Token struct {
+			Access  string `json:"access"`
+			Refresh string `json:"refresh"`
+		} `json:"token"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+		return "", err
+	}
+
+	claims, err := ParseJWTClaims(res.Token.Access)
+	if err != nil {
+		return "", err
+	}
+
+	a.userID = res.ID
+	if a.userID == "" {
+		a.userID = claims.ID
+	}
+	a.accessToken = res.Token.Access
+	a.refreshToken = res.Token.Refresh
+	a.accessExp = claims.Exp
+	a.lastLogin = a.cfg.Now()
+
+	return a.accessToken, nil
+}
+
 func (a *AuthManager) UserID() string {
-	return ""
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.userID
 }
 
-// AccessToken returns a valid access token, proactively refreshing before expiry.
 func (a *AuthManager) AccessToken(ctx context.Context) (string, error) {
-	return "", errors.New("not implemented")
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	if a.accessToken == "" {
+		return a.loginLocked(ctx)
+	}
+
+	if a.accessExp > 0 && a.cfg.Now().Add(a.cfg.RefreshSkew).Unix() >= a.accessExp {
+		// Proactive refresh
+		token, err := a.refreshLocked(ctx)
+		if err != nil {
+			// Fallback to login on refresh error
+			token, err = a.loginLocked(ctx)
+		}
+		return token, err
+	}
+
+	return a.accessToken, nil
 }
 
-// InvalidateAndRefresh discards failedToken and returns a fresh access token.
 func (a *AuthManager) InvalidateAndRefresh(ctx context.Context, failedToken string) (string, error) {
-	return "", errors.New("not implemented")
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	token, err := a.refreshLocked(ctx)
+	if err != nil {
+		// Fallback to login on 400/401/403
+		token, err = a.loginLocked(ctx)
+	}
+	return token, err
 }
 
-// DoJSON performs an authenticated V3 request and decodes the JSON response into dst.
+func (a *AuthManager) refreshLocked(ctx context.Context) (string, error) {
+	if a.refreshToken == "" {
+		return a.loginLocked(ctx)
+	}
+
+	body := map[string]string{"refresh": a.refreshToken}
+	jsonBody, err := json.Marshal(body)
+	if err != nil {
+		return "", err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.cfg.BaseURL+"/v3/refresh", bytes.NewReader(jsonBody))
+	if err != nil {
+		return "", err
+	}
+	h := req.Header
+	ApplyV3Headers(h, a.refreshToken)
+
+	resp, err := a.cfg.HTTPClient.Do(req)
+	if err != nil {
+		return "", a.redactError(err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusOK {
+		var res struct {
+			Access  string `json:"access"`
+			Refresh string `json:"refresh"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+			return "", err
+		}
+		claims, err := ParseJWTClaims(res.Access)
+		if err != nil {
+			return "", err
+		}
+		a.accessToken = res.Access
+		a.accessExp = claims.Exp
+		if res.Refresh != "" {
+			a.refreshToken = res.Refresh
+		}
+		return a.accessToken, nil
+	}
+
+	// 400/401/403 from /v3/refresh falls back to /v3/login
+	if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		a.refreshToken = "" // Clear stored refresh token
+		return a.loginLocked(ctx)
+	}
+
+	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBodyBytes))
+	return "", a.redactError(fmt.Errorf("refresh failed with status %d: %s", resp.StatusCode, string(bodyBytes)))
+}
+
 func (a *AuthManager) DoJSON(ctx context.Context, method, path string, reqBody []byte, dst any) error {
-	return errors.New("not implemented")
+	token, err := a.AccessToken(ctx)
+	if err != nil {
+		return err
+	}
+
+	res, err := a.doRequestLocked(ctx, method, path, reqBody, token)
+	if err != nil {
+		return err
+	}
+
+	if res.StatusCode == http.StatusUnauthorized {
+		res.Body.Close()
+		// Single retry
+		token, err = a.InvalidateAndRefresh(ctx, token)
+		if err != nil {
+			return err
+		}
+		res, err = a.doRequestLocked(ctx, method, path, reqBody, token)
+		if err != nil {
+			return err
+		}
+	}
+
+	defer res.Body.Close()
+
+	if res.StatusCode != http.StatusOK {
+		return &APIError{
+			Method:     method,
+			Path:       path,
+			StatusCode: res.StatusCode,
+		}
+	}
+
+	if dst != nil {
+		if err := json.NewDecoder(res.Body).Decode(dst); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (a *AuthManager) doRequestLocked(ctx context.Context, method, path string, reqBody []byte, token string) (*http.Response, error) {
+	var bodyReader io.Reader
+	if reqBody != nil {
+		bodyReader = bytes.NewReader(reqBody)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, a.cfg.BaseURL+path, bodyReader)
+	if err != nil {
+		return nil, err
+	}
+	ApplyV3Headers(req.Header, token)
+
+	resp, err := a.cfg.HTTPClient.Do(req)
+	if err != nil {
+		return nil, a.redactError(err)
+	}
+	return resp, nil
+}
+
+func (a *AuthManager) redactError(err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	secrets := []string{a.cfg.Password, a.accessToken, a.refreshToken}
+	return errors.New(RedactSecrets(msg, secrets...))
 }
