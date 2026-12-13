@@ -223,12 +223,7 @@ func (a *AuthManager) AccessToken(ctx context.Context) (string, error) {
 
 	if a.accessExp > 0 && a.cfg.Now().Add(a.cfg.RefreshSkew).Unix() >= a.accessExp {
 		// Proactive refresh
-		token, err := a.refreshLocked(ctx)
-		if err != nil {
-			// Fallback to login on refresh error
-			token, err = a.loginLocked(ctx)
-		}
-		return token, err
+		return a.refreshLocked(ctx)
 	}
 
 	return a.accessToken, nil
@@ -238,12 +233,7 @@ func (a *AuthManager) InvalidateAndRefresh(ctx context.Context, failedToken stri
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	token, err := a.refreshLocked(ctx)
-	if err != nil {
-		// Fallback to login on 400/401/403
-		token, err = a.loginLocked(ctx)
-	}
-	return token, err
+	return a.refreshLocked(ctx)
 }
 
 func (a *AuthManager) refreshLocked(ctx context.Context) (string, error) {
