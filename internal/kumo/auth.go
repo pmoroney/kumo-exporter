@@ -10,12 +10,13 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 )
 
-var jwtRegex = regexp.MustCompile(`[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+`)
+var jwtRegex = regexp.MustCompile(`eyJ[a-zA-Z0-9_-]+\.eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+`)
 
 const (
 	AppVersion              = "3.2.4"
@@ -71,12 +72,18 @@ func ApplyV3Headers(h http.Header, bearerToken string) {
 }
 
 func RedactSecrets(s string, secrets ...string) string {
-	s = jwtRegex.ReplaceAllString(s, "[REDACTED]")
-	for _, secret := range secrets {
+	sortedSecrets := make([]string, len(secrets))
+	copy(sortedSecrets, secrets)
+	sort.Slice(sortedSecrets, func(i, j int) bool {
+		return len(sortedSecrets[i]) > len(sortedSecrets[j])
+	})
+
+	for _, secret := range sortedSecrets {
 		if secret != "" {
 			s = strings.ReplaceAll(s, secret, "[REDACTED]")
 		}
 	}
+	s = jwtRegex.ReplaceAllString(s, "[REDACTED]")
 	return s
 }
 
@@ -123,10 +130,13 @@ func NewAuthManager(cfg AuthConfig) (*AuthManager, error) {
 			}
 		}
 	}
-	if cfg.MinLoginInterval == 0 {
+	if cfg.BaseURL != "" {
+		cfg.BaseURL = strings.TrimRight(cfg.BaseURL, "/")
+	}
+	if cfg.MinLoginInterval < DefaultMinLoginInterval {
 		cfg.MinLoginInterval = DefaultMinLoginInterval
 	}
-	if cfg.RefreshSkew == 0 {
+	if cfg.RefreshSkew <= 0 {
 		cfg.RefreshSkew = DefaultRefreshSkew
 	}
 	if cfg.HTTPClient == nil {
@@ -143,11 +153,13 @@ func (a *AuthManager) Login(ctx context.Context) (string, error) {
 
 func (a *AuthManager) loginLocked(ctx context.Context) (string, error) {
 	now := a.cfg.Now()
-	elapsed := now.Sub(a.lastLogin)
-	if elapsed < a.cfg.MinLoginInterval {
-		remaining := a.cfg.MinLoginInterval - elapsed
-		if err := a.cfg.Sleep(ctx, remaining); err != nil {
-			return "", err
+	if !a.lastLogin.IsZero() {
+		elapsed := now.Sub(a.lastLogin)
+		if elapsed < a.cfg.MinLoginInterval {
+			remaining := a.cfg.MinLoginInterval - elapsed
+			if err := a.cfg.Sleep(ctx, remaining); err != nil {
+				return "", err
+			}
 		}
 	}
 
@@ -168,15 +180,19 @@ func (a *AuthManager) loginLocked(ctx context.Context) (string, error) {
 	h := req.Header
 	ApplyV3Headers(h, "")
 
+	a.lastLogin = a.cfg.Now()
 	resp, err := a.cfg.HTTPClient.Do(req)
 	if err != nil {
-		return "", a.redactError(err)
+		return "", a.redactErrorLocked(err, "")
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBodyBytes))
-		return "", a.redactError(fmt.Errorf("login failed with status %d: %s", resp.StatusCode, string(bodyBytes)))
+		return "", &APIError{
+			Method:     http.MethodPost,
+			Path:       "/v3/login",
+			StatusCode: resp.StatusCode,
+		}
 	}
 
 	var res struct {
@@ -186,7 +202,7 @@ func (a *AuthManager) loginLocked(ctx context.Context) (string, error) {
 			Refresh string `json:"refresh"`
 		} `json:"token"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, MaxResponseBodyBytes)).Decode(&res); err != nil {
 		return "", err
 	}
 
@@ -256,7 +272,7 @@ func (a *AuthManager) refreshLocked(ctx context.Context) (string, error) {
 
 	resp, err := a.cfg.HTTPClient.Do(req)
 	if err != nil {
-		return "", a.redactError(err)
+		return "", a.redactErrorLocked(err, a.refreshToken)
 	}
 	defer resp.Body.Close()
 
@@ -265,7 +281,7 @@ func (a *AuthManager) refreshLocked(ctx context.Context) (string, error) {
 			Access  string `json:"access"`
 			Refresh string `json:"refresh"`
 		}
-		if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+		if err := json.NewDecoder(io.LimitReader(resp.Body, MaxResponseBodyBytes)).Decode(&res); err != nil {
 			return "", err
 		}
 		claims, err := ParseJWTClaims(res.Access)
@@ -286,8 +302,11 @@ func (a *AuthManager) refreshLocked(ctx context.Context) (string, error) {
 		return a.loginLocked(ctx)
 	}
 
-	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBodyBytes))
-	return "", a.redactError(fmt.Errorf("refresh failed with status %d: %s", resp.StatusCode, string(bodyBytes)))
+	return "", &APIError{
+		Method:     http.MethodPost,
+		Path:       "/v3/refresh",
+		StatusCode: resp.StatusCode,
+	}
 }
 
 func (a *AuthManager) DoJSON(ctx context.Context, method, path string, reqBody []byte, dst any) error {
@@ -296,7 +315,7 @@ func (a *AuthManager) DoJSON(ctx context.Context, method, path string, reqBody [
 		return err
 	}
 
-	res, err := a.doRequestLocked(ctx, method, path, reqBody, token)
+	res, err := a.doRequest(ctx, method, path, reqBody, token)
 	if err != nil {
 		return err
 	}
@@ -308,7 +327,7 @@ func (a *AuthManager) DoJSON(ctx context.Context, method, path string, reqBody [
 		if err != nil {
 			return err
 		}
-		res, err = a.doRequestLocked(ctx, method, path, reqBody, token)
+		res, err = a.doRequest(ctx, method, path, reqBody, token)
 		if err != nil {
 			return err
 		}
@@ -325,7 +344,7 @@ func (a *AuthManager) DoJSON(ctx context.Context, method, path string, reqBody [
 	}
 
 	if dst != nil {
-		if err := json.NewDecoder(res.Body).Decode(dst); err != nil {
+		if err := json.NewDecoder(io.LimitReader(res.Body, MaxResponseBodyBytes)).Decode(dst); err != nil {
 			return err
 		}
 	}
@@ -333,7 +352,7 @@ func (a *AuthManager) DoJSON(ctx context.Context, method, path string, reqBody [
 	return nil
 }
 
-func (a *AuthManager) doRequestLocked(ctx context.Context, method, path string, reqBody []byte, token string) (*http.Response, error) {
+func (a *AuthManager) doRequest(ctx context.Context, method, path string, reqBody []byte, token string) (*http.Response, error) {
 	var bodyReader io.Reader
 	if reqBody != nil {
 		bodyReader = bytes.NewReader(reqBody)
@@ -347,16 +366,25 @@ func (a *AuthManager) doRequestLocked(ctx context.Context, method, path string, 
 
 	resp, err := a.cfg.HTTPClient.Do(req)
 	if err != nil {
-		return nil, a.redactError(err)
+		return nil, a.redactError(err, token)
 	}
 	return resp, nil
 }
 
-func (a *AuthManager) redactError(err error) error {
+func (a *AuthManager) redactError(err error, token string) error {
+	if err == nil {
+		return nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.redactErrorLocked(err, token)
+}
+
+func (a *AuthManager) redactErrorLocked(err error, token string) error {
 	if err == nil {
 		return nil
 	}
 	msg := err.Error()
-	secrets := []string{a.cfg.Password, a.accessToken, a.refreshToken}
+	secrets := []string{a.cfg.Password, a.accessToken, a.refreshToken, token}
 	return errors.New(RedactSecrets(msg, secrets...))
 }
