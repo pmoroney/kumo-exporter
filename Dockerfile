@@ -1,10 +1,18 @@
-FROM python:3.11-slim
+FROM golang:1.25-alpine AS builder
 
-WORKDIR /app
+WORKDIR /src
+COPY go.mod ./
+COPY cmd ./cmd
+COPY internal ./internal
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/kumo-exporter ./cmd/kumo-exporter
 
-COPY exporter.py .
+FROM alpine:3.21
 
-CMD ["python", "-u", "exporter.py"]
+RUN apk add --no-cache ca-certificates && adduser -D -H -u 10001 kumo
+COPY --from=builder /out/kumo-exporter /usr/local/bin/kumo-exporter
+
+USER kumo
+EXPOSE 9555
+
+ENTRYPOINT ["/usr/local/bin/kumo-exporter"]
