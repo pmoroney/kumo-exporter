@@ -48,9 +48,7 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger, ln net.Lis
 	// 1. Wiring
 	auth, err := kumo.NewAuthManager(kumo.AuthConfig{
 		BaseURL:    cfg.BaseURL,
-		Username:   cfg.Username,
-		Password:   cfg.Password,
-		HTTPClient: &http.Client{Timeout: 0},
+		HTTPClient: &http.Client{Timeout: 30 * time.Second},
 		Now:        time.Now,
 	})
 	if err != nil {
@@ -114,19 +112,21 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger, ln net.Lis
 		} else {
 			collErrCh <- nil
 		}
-		close(collErrCh)
 	}()
 
 	// 4. Graceful shutdown
 	var finalErr error
+	var collDone, srvDone bool
 	select {
 	case <-ctx.Done():
 		logger.Info("shutting down")
 	case err := <-collErrCh:
+		collDone = true
 		if err != nil {
 			finalErr = fmt.Errorf("collector failed: %w", err)
 		}
 	case err := <-srvErrCh:
+		srvDone = true
 		if err != nil {
 			finalErr = fmt.Errorf("metrics server failed: %w", err)
 		}
@@ -138,14 +138,19 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger, ln net.Lis
 
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		logger.Error("http server shutdown error", "error", err)
+		srv.Close()
 	}
 
 	// Wait for both to exit
-	for i := 0; i < 2; i++ {
+	for !collDone || !srvDone {
 		select {
 		case <-collErrCh:
+			collDone = true
 		case <-srvErrCh:
+			srvDone = true
 		case <-shutdownCtx.Done():
+			logger.Warn("timeout waiting for goroutines to exit")
+			return finalErr
 		}
 	}
 

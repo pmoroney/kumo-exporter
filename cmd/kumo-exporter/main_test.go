@@ -30,10 +30,14 @@ func newLogCapturer() *logCapturer {
 	}
 }
 
-func (c *logCapturer) Handler() slog.Handler {
+func (c *logCapturer) Write(p []byte) (n int, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return slog.NewTextHandler(c.buffer, nil)
+	return c.buffer.Write(p)
+}
+
+func (c *logCapturer) Handler() slog.Handler {
+	return slog.NewTextHandler(c, nil)
 }
 
 func (c *logCapturer) String() string {
@@ -419,11 +423,11 @@ func TestEndToEndGracefulShutdown(t *testing.T) {
 		errCh <- run(ctx, cfg, logger, ln)
 	}()
 
-	// Wait until server is serving /healthz
+	// Wait until exporter is up and running
 	pollUntil(t, 5*time.Second, 100*time.Millisecond, func() bool {
-		code, _ := checkHealthz(t, addr)
-		return code == http.StatusOK
-	}, "server ready for shutdown test")
+		metrics := readMetrics(t, addr)
+		return strings.Contains(metrics, "kumo_exporter_up 1")
+	}, "exporter up for shutdown test")
 
 	cancel()
 
