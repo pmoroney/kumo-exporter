@@ -24,31 +24,33 @@ func main() {
 		os.Exit(1)
 	}
 
-	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	logger.Info("starting kumo-exporter", "config", cfg)
-
 	ln, err := net.Listen("tcp", cfg.ListenAddr())
 	if err != nil {
-		logger.Error("failed to listen", "error", err)
+		fmt.Fprintf(os.Stderr, "failed to listen: %v\n", err)
 		os.Exit(1)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if err := run(ctx, cfg, logger, ln); err != nil {
-		logger.Error("runtime error", "error", err)
+	if err := run(ctx, cfg, nil, ln); err != nil {
+		fmt.Fprintf(os.Stderr, "runtime error: %v\n", err)
 		os.Exit(1)
 	}
 }
 
 func run(ctx context.Context, cfg config.Config, logger *slog.Logger, ln net.Listener) error {
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(os.Stderr, nil))
+	}
+	logger.Info("starting kumo-exporter", "config", cfg)
+
 	// 1. Wiring
 	auth, err := kumo.NewAuthManager(kumo.AuthConfig{
 		BaseURL:    cfg.BaseURL,
 		Username:   cfg.Username,
 		Password:   cfg.Password,
-		HTTPClient: &http.Client{Timeout: 30 * time.Second},
+		HTTPClient: &http.Client{Timeout: 0},
 		Now:        time.Now,
 	})
 	if err != nil {
@@ -60,7 +62,7 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger, ln net.Lis
 	sockClient, err := kumo.NewSocketClient(kumo.SocketConfig{
 		SocketURL:  cfg.SocketURL,
 		Tokens:     auth,
-		HTTPClient: &http.Client{Timeout: 30 * time.Second},
+		HTTPClient: &http.Client{Timeout: 0},
 		Now:        time.Now,
 		Logger:     logger,
 	})
@@ -91,10 +93,13 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger, ln net.Lis
 	}
 
 	// Start HTTP server immediately
+	srvErrCh := make(chan error, 1)
 	go func() {
 		logger.Info("starting metrics server", "addr", ln.Addr().String())
 		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
-			logger.Error("metrics server error", "error", err)
+			srvErrCh <- err
+		} else {
+			srvErrCh <- nil
 		}
 	}()
 
@@ -102,21 +107,28 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger, ln net.Lis
 	collCtx, cancelColl := context.WithCancel(ctx)
 	defer cancelColl()
 
-	collErrChan := make(chan error, 1)
+	collErrCh := make(chan error, 1)
 	go func() {
 		if err := coll.Run(collCtx); err != nil {
-			collErrChan <- err
+			collErrCh <- err
+		} else {
+			collErrCh <- nil
 		}
-		close(collErrChan)
+		close(collErrCh)
 	}()
 
 	// 4. Graceful shutdown
+	var finalErr error
 	select {
 	case <-ctx.Done():
 		logger.Info("shutting down")
-	case err := <-collErrChan:
+	case err := <-collErrCh:
 		if err != nil {
-			return fmt.Errorf("collector failed: %w", err)
+			finalErr = fmt.Errorf("collector failed: %w", err)
+		}
+	case err := <-srvErrCh:
+		if err != nil {
+			finalErr = fmt.Errorf("metrics server failed: %w", err)
 		}
 	}
 
@@ -128,8 +140,17 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger, ln net.Lis
 		logger.Error("http server shutdown error", "error", err)
 	}
 
-	// Wait for collector to finish
-	<-collErrChan
+	// Wait for both to exit
+	for i := 0; i < 2; i++ {
+		select {
+		case <-collErrCh:
+		case <-srvErrCh:
+		case <-shutdownCtx.Done():
+		}
+	}
 
-	return nil
+	if ctx.Err() != nil {
+		return nil
+	}
+	return finalErr
 }
