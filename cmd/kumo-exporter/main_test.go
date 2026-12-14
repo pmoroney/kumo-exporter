@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -82,6 +83,18 @@ func newMockKumoServer() *mockKumoServer {
 
 		switch r.URL.Path {
 		case "/v3/login":
+			var req struct {
+				Username string `json:"username"`
+				Password string `json:"password"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if req.Username != "user" || (req.Password != "pass" && req.Password != "SECRET_PASSWORD_123") {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
 			w.WriteHeader(http.StatusOK)
 			fmt.Fprint(w, `{"id":"user-1","token":{"access":"eyJ.eyJpZCI6InVzZXItMSIsImV4cCI6OTk5OTk5OTk5OX0.eyJ","refresh":"eyJ.eyJpZCI6InVzZXItMSIsImV4cCI6OTk5OTk5OTk5OX0.eyJ"}}`)
 		case "/v3/refresh":

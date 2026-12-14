@@ -48,6 +48,8 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger, ln net.Lis
 	// 1. Wiring
 	auth, err := kumo.NewAuthManager(kumo.AuthConfig{
 		BaseURL:    cfg.BaseURL,
+		Username:   cfg.Username,
+		Password:   cfg.Password,
 		HTTPClient: &http.Client{Timeout: 30 * time.Second},
 		Now:        time.Now,
 	})
